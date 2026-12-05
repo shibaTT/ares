@@ -317,9 +317,13 @@ class NgInputRequest {
   /// The JSON-RPC request frame this came from, when the gateway sent one.
   final NgServerRequest? request;
 
-  /// The request id a `clarify.request` **event** carries; the event path
-  /// answers with `clarify.respond` instead of replying to a request frame.
-  final String? requestId;
+  /// The `prompt_id` a `clarify.request` **event** carries; the event path
+  /// answers with `clarify.respond` (session, generation, prompt_id, answer)
+  /// instead of replying to a request frame.
+  final String? promptId;
+
+  /// The turn generation the prompt was opened in (answers are fenced by it).
+  final int? generation;
   final NgRequestKind kind;
   final String title;
   final String body;
@@ -329,11 +333,12 @@ class NgInputRequest {
   final bool masked;
 
   /// Identity used for dedupe, cancel and the sidebar's attention badge.
-  String get id => request?.id ?? requestId ?? '';
+  String get id => request?.id ?? promptId ?? '';
 
   NgInputRequest._(
     this.request, {
-    this.requestId,
+    this.promptId,
+    this.generation,
     required this.kind,
     required this.title,
     this.body = '',
@@ -352,21 +357,33 @@ class NgInputRequest {
 
   /// Parses a `clarify.request` **event** into a prompt.
   ///
-  /// The canonical owner publishes the question as an event as well as (for
-  /// clients that advertise it) a request frame; NextGen only ever saw the
-  /// frame, so a question asked over the event path vanished.
+  /// The owner's event payload is
+  /// `{kind, prompt_id, execution_generation, question, choices[], multi_select}`
+  /// (`gateway/session_pending_controls.py`); older emitters send
+  /// `{request_id, questions[{qid, question, choices, multi_select}]}`. Both
+  /// shapes are accepted, because the app only ever saw the request frame and
+  /// silently dropped the question when it arrived as an event.
   static NgInputRequest? fromClarifyEvent(Map<String, dynamic> data) {
-    final requestId = data['request_id']?.toString().trim() ?? '';
-    if (requestId.isEmpty) return null;
+    final id = (data['prompt_id'] ?? data['request_id'])?.toString().trim() ?? '';
+    if (id.isEmpty) return null;
+    final generation = switch (data['execution_generation']) {
+      final int value => value,
+      final num value => value.toInt(),
+      final String value => int.tryParse(value),
+      _ => null,
+    };
     final batch = <NgClarifyQuestion>[];
     final raw = data['questions'];
     if (raw is List) {
       for (final q in raw) {
-        if (q is! Map || q['qid'] == null) continue;
+        if (q is! Map) continue;
+        final qid = q['qid']?.toString();
+        final text = q['question']?.toString() ?? '';
+        if (text.isEmpty && qid == null) continue;
         batch.add(
           NgClarifyQuestion(
-            q['qid'].toString(),
-            q['question']?.toString() ?? '',
+            qid,
+            text,
             _strings(q['choices']),
             q['multi_select'] == true,
           ),
@@ -387,7 +404,8 @@ class NgInputRequest {
     if (batch.isEmpty) return null;
     return NgInputRequest._(
       null,
-      requestId: requestId,
+      promptId: id,
+      generation: generation,
       kind: NgRequestKind.clarify,
       title: batch.length == 1
           ? ngL.ng_hermes_has_a_question
@@ -2352,23 +2370,38 @@ class NgChatController extends ChangeNotifier {
   }
 
   /// Sends the answers of an event-sourced clarify back over the socket.
+  ///
+  /// The event path answers through `clarify.respond` with the prompt's id and
+  /// the turn generation it was opened in; the frame path (a `srq-` request)
+  /// already answers by replying to the frame.
   Future<void> _answerClarifyOverSocket(
     NgInputRequest current,
     List<String> texts,
   ) async {
-    final socket = gateway.socket;
-    final requestId = current.requestId;
-    if (socket == null || requestId == null) return;
+    final promptId = current.promptId;
+    if (promptId == null) return;
+    final sessionId = storedId ?? runtimeId;
+    if (sessionId == null) return;
     try {
-      for (var i = 0; i < current.questions.length; i++) {
-        final question = current.questions[i];
-        await socket.respondToClarify(
-          requestId: requestId,
-          answer: i < texts.length ? texts[i] : '',
-          questionId: question.qid,
-        );
-        if (_disposed || !identical(request, current)) return;
+      if (current.questions.length <= 1) {
+        await gateway.call('clarify.respond', {
+          'session_id': sessionId,
+          'execution_generation': current.generation ?? _executionGeneration ?? 0,
+          'prompt_id': promptId,
+          'answer': texts.isEmpty ? '' : texts.first,
+        });
+      } else {
+        for (var i = 0; i < current.questions.length; i++) {
+          await gateway.call('clarify.respond', {
+            'session_id': sessionId,
+            'execution_generation':
+                current.generation ?? _executionGeneration ?? 0,
+            'prompt_id': promptId,
+            'answer': i < texts.length ? texts[i] : '',
+          });
+        }
       }
+      if (_disposed || !identical(request, current)) return;
       request = null;
       _changed();
     } catch (e) {
