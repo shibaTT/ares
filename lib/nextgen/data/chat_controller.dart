@@ -314,7 +314,12 @@ class NgClarifyQuestion {
 
 /// Something the agent is blocked on until the user answers.
 class NgInputRequest {
-  final NgServerRequest request;
+  /// The JSON-RPC request frame this came from, when the gateway sent one.
+  final NgServerRequest? request;
+
+  /// The request id a `clarify.request` **event** carries; the event path
+  /// answers with `clarify.respond` instead of replying to a request frame.
+  final String? requestId;
   final NgRequestKind kind;
   final String title;
   final String body;
@@ -323,8 +328,12 @@ class NgInputRequest {
   final List<NgClarifyQuestion> questions;
   final bool masked;
 
+  /// Identity used for dedupe, cancel and the sidebar's attention badge.
+  String get id => request?.id ?? requestId ?? '';
+
   NgInputRequest._(
     this.request, {
+    this.requestId,
     required this.kind,
     required this.title,
     this.body = '',
@@ -340,6 +349,52 @@ class NgInputRequest {
             .where((e) => e.isNotEmpty)
             .toList()
       : const [];
+
+  /// Parses a `clarify.request` **event** into a prompt.
+  ///
+  /// The canonical owner publishes the question as an event as well as (for
+  /// clients that advertise it) a request frame; NextGen only ever saw the
+  /// frame, so a question asked over the event path vanished.
+  static NgInputRequest? fromClarifyEvent(Map<String, dynamic> data) {
+    final requestId = data['request_id']?.toString().trim() ?? '';
+    if (requestId.isEmpty) return null;
+    final batch = <NgClarifyQuestion>[];
+    final raw = data['questions'];
+    if (raw is List) {
+      for (final q in raw) {
+        if (q is! Map || q['qid'] == null) continue;
+        batch.add(
+          NgClarifyQuestion(
+            q['qid'].toString(),
+            q['question']?.toString() ?? '',
+            _strings(q['choices']),
+            q['multi_select'] == true,
+          ),
+        );
+      }
+    }
+    final flat = data['question']?.toString() ?? '';
+    if (batch.isEmpty && flat.isNotEmpty) {
+      batch.add(
+        NgClarifyQuestion(
+          null,
+          flat,
+          _strings(data['choices']),
+          data['multi_select'] == true,
+        ),
+      );
+    }
+    if (batch.isEmpty) return null;
+    return NgInputRequest._(
+      null,
+      requestId: requestId,
+      kind: NgRequestKind.clarify,
+      title: batch.length == 1
+          ? ngL.ng_hermes_has_a_question
+          : ngL.ng_hermes_has_questions,
+      questions: batch,
+    );
+  }
 
   static NgInputRequest? parse(NgServerRequest request) {
     final p = request.params;
@@ -1173,7 +1228,11 @@ class NgChatController extends ChangeNotifier {
   bool _isMine(StreamEvent event) {
     final id = event.sessionId;
     if (id == null) return false;
-    return id == runtimeId || id == storedId;
+    if (id == runtimeId || id == storedId) return true;
+    // The owner may answer a stored session from a runtime this app never
+    // resumed (another surface opened it); the stored mapping still counts.
+    final mapped = gateway.storedIdFor(id);
+    return mapped != null && storedId != null && mapped == storedId;
   }
 
   // ── Catch-up (Kyllene's ChatSession.catchUp) ──────────────────────────
@@ -1556,7 +1615,31 @@ class NgChatController extends ChangeNotifier {
         final id = s('id') ?? s('request_id');
         if (id != null) {
           gateway.forgetRequest(id);
-          if (request?.request.id == id) request = null;
+          if (request?.id == id) request = null;
+        }
+      case 'clarify.request':
+        // The owner publishes the question as an event too; without this the
+        // NextGen chat never showed a clarify the app didn't get as a frame.
+        final asked = NgInputRequest.fromClarifyEvent(p);
+        if (asked == null) return;
+        if (request?.id == asked.id) return;
+        request = asked;
+      case 'clarify.remaining':
+        // Batch lock bookkeeping: a fully answered request is withdrawn.
+        final keep = p['remaining'];
+        if (keep is List && request != null) {
+          final open = {
+            for (final q in keep)
+              if (q != null) q.toString(),
+          };
+          final current = request!;
+          if (open.isEmpty) {
+            request = null;
+          } else if (current.questions.every(
+            (q) => q.qid == null || !open.contains(q.qid),
+          )) {
+            request = null;
+          }
         }
       default:
         return;
@@ -1572,6 +1655,8 @@ class NgChatController extends ChangeNotifier {
           'session.updated' ||
           'session.info' ||
           'session.title' ||
+          'clarify.request' ||
+          'clarify.remaining' ||
           'notice':
         _changedNow();
       default:
@@ -1751,7 +1836,7 @@ class NgChatController extends ChangeNotifier {
 
   /// Drops the request [id] once it was answered elsewhere (a notification).
   void forgetRequest(String id) {
-    if (request?.request.id != id) return;
+    if (request?.id != id) return;
     request = null;
     _changed();
   }
@@ -2220,8 +2305,12 @@ class NgChatController extends ChangeNotifier {
   bool _answer(Map<String, dynamic> result) {
     final current = request;
     if (current == null) return false;
-    final ok = current.request.raw.respond(result);
-    gateway.forgetRequest(current.request.id);
+    final frame = current.request;
+    // An event-sourced prompt has no frame to reply to; its answers go back
+    // over the socket (see [answerClarify]).
+    if (frame == null) return false;
+    final ok = frame.raw.respond(result);
+    gateway.forgetRequest(frame.id);
     request = null;
     _changed();
     return ok;
@@ -2241,6 +2330,12 @@ class NgChatController extends ChangeNotifier {
           },
         )
         .toList();
+    // A question that arrived as a `clarify.request` event is answered with
+    // `clarify.respond` per question, not by replying to a request frame.
+    if (current.request == null) {
+      unawaited(_answerClarifyOverSocket(current, texts));
+      return true;
+    }
     final batch = current.questions.any((q) => q.qid != null);
     return _answer(
       batch
@@ -2256,7 +2351,48 @@ class NgChatController extends ChangeNotifier {
     );
   }
 
-  bool cancelClarify() => _answer(const {});
+  /// Sends the answers of an event-sourced clarify back over the socket.
+  Future<void> _answerClarifyOverSocket(
+    NgInputRequest current,
+    List<String> texts,
+  ) async {
+    final socket = gateway.socket;
+    final requestId = current.requestId;
+    if (socket == null || requestId == null) return;
+    try {
+      for (var i = 0; i < current.questions.length; i++) {
+        final question = current.questions[i];
+        await socket.respondToClarify(
+          requestId: requestId,
+          answer: i < texts.length ? texts[i] : '',
+          questionId: question.qid,
+        );
+        if (_disposed || !identical(request, current)) return;
+      }
+      request = null;
+      _changed();
+    } catch (e) {
+      if (!_disposed) {
+        error = _clean(e);
+        _changed();
+      }
+    }
+  }
+
+  bool cancelClarify() {
+    final current = request;
+    if (current != null && current.request == null) {
+      // Event-sourced: an empty answer is the gateway's "skipped".
+      unawaited(
+        _answerClarifyOverSocket(
+          current,
+          List<String>.filled(current.questions.length, ''),
+        ),
+      );
+      return true;
+    }
+    return _answer(const {});
+  }
 
   bool answerValue(String value) => _answer({'value': value});
 

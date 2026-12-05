@@ -554,7 +554,7 @@ class _PendingRequestBanner extends StatelessWidget {
     return ListenableBuilder(
       listenable: Listenable.merge([gateway, chat]),
       builder: (context, _) {
-        final shown = chat.request?.request.id;
+        final shown = chat.request?.id;
         final pending = [
           for (final request in gateway.openRequests.values)
             if (request.id != shown) request,
