@@ -1409,6 +1409,16 @@ class NgChatController extends ChangeNotifier {
             _onServerRequest(pending);
           }
         }
+        // Event-path prompts (the owner publishes them as `clarify.request`)
+        // are replayed in the resume snapshot as `prompts`, not as request
+        // frames; ignoring them loses the question whenever the app attached
+        // after it was asked (reconnects, backgrounding, SSH tunnel drops).
+        final prompts = result['prompts'];
+        if (prompts is List) {
+          for (final raw in prompts) {
+            if (raw is Map) _adoptPrompt(Map<String, dynamic>.from(raw));
+          }
+        }
       }
       // The same window as shown, so a long scroll back isn't lost.
       final limit = max(ngHistoryPage, _rowIds.length).clamp(1, 500);
@@ -1856,6 +1866,22 @@ class NgChatController extends ChangeNotifier {
   void forgetRequest(String id) {
     if (request?.id != id) return;
     request = null;
+    _changed();
+  }
+
+  /// Adopts a prompt replayed by `session.resume` (`prompts[]`), which carries
+  /// the same fields as the `clarify.request` event payload.
+  ///
+  /// Only clarify is adopted: approval answers are keyed by `request_id` or
+  /// "the oldest pending", so guessing an id could approve the wrong command.
+  void _adoptPrompt(Map<String, dynamic> raw) {
+    if (_disposed) return;
+    if ((raw['kind']?.toString() ?? '') != 'clarify') return;
+    final asked = NgInputRequest.fromClarifyEvent(raw);
+    if (asked == null) return;
+    final current = request;
+    if (current != null) return;
+    request = asked;
     _changed();
   }
 
